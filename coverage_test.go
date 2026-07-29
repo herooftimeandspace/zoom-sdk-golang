@@ -788,21 +788,21 @@ func TestClientConstructorsAndRequestBranches(t *testing.T) {
 			validator: &SchemaValidator{tools: &OpenAPITools{}},
 		},
 	}
-	if _, err := badJSONClient.handleResponse("GET", "/users/me", "https://api.zoom.us/v2/users/me", &http.Response{
+	if _, err := badJSONClient.handleResponse("GET", "/users/me", &http.Response{
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(strings.NewReader("{")),
 		Header:     http.Header{},
 	}, time.Now()); err == nil {
 		t.Fatal("expected invalid JSON response to fail")
 	}
-	if _, err := badJSONClient.handleResponse("GET", "/users/me", "https://api.zoom.us/v2/users/me", &http.Response{
+	if _, err := badJSONClient.handleResponse("GET", "/users/me", &http.Response{
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(strings.NewReader(`{"wrong":true}`)),
 		Header:     http.Header{},
 	}, time.Now()); err == nil {
 		t.Fatal("expected schema validation to fail")
 	}
-	if _, err := badJSONClient.handleResponse("GET", "/users/me", "https://api.zoom.us/v2/users/me", &http.Response{
+	if _, err := badJSONClient.handleResponse("GET", "/users/me", &http.Response{
 		StatusCode: http.StatusBadGateway,
 		Body:       io.NopCloser(strings.NewReader("bad gateway")),
 		Header:     http.Header{},
@@ -866,7 +866,7 @@ func TestClientConstructorsAndRequestBranches(t *testing.T) {
 			validator: &SchemaValidator{tools: &OpenAPITools{}},
 		},
 	}
-	if _, err := emptyBodyClient.handleResponse("GET", "/users/me", "https://api.zoom.us/v2/users/me", &http.Response{
+	if _, err := emptyBodyClient.handleResponse("GET", "/users/me", &http.Response{
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(strings.NewReader("")),
 		Header:     http.Header{},
