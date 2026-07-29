@@ -133,29 +133,33 @@ func (c *Client) Request(ctx context.Context, method string, path string, option
 		c.logger.Log("INFO", "Sending Zoom API request.", map[string]any{
 			"event":         "request_attempt",
 			"method":        normalizedMethod,
-			"url":           requestURL,
 			"path":          actualPath,
 			"retry_attempt": attempt,
 		})
 		response, reqErr := c.httpClient.Do(request)
-		cancel()
 		if reqErr != nil {
+			cancel()
 			lastErr = reqErr
 			if attempt < c.settings.MaxRetries && isRetriableMethod(normalizedMethod) {
-				c.logRetry(normalizedMethod, requestURL, actualPath, attempt+1, reqErr.Error(), 0)
-				time.Sleep(c.calculateBackoff(attempt))
+				c.logRetry(normalizedMethod, actualPath, attempt+1, "transport", 0)
+				if err := waitForRetry(ctx, c.calculateBackoff(attempt)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, reqErr
 		}
-		payload, parseErr := c.handleResponse(normalizedMethod, actualPath, requestURL, response, startedAt)
+		payload, parseErr := c.handleResponse(normalizedMethod, actualPath, response, startedAt)
+		cancel()
 		if parseErr == nil {
 			return payload, nil
 		}
 		lastErr = parseErr
 		if attempt < c.settings.MaxRetries && isRetriableStatus(response.StatusCode) && isRetriableMethod(normalizedMethod) {
-			c.logRetry(normalizedMethod, requestURL, actualPath, attempt+1, fmt.Sprintf("HTTP %d", response.StatusCode), response.StatusCode)
-			time.Sleep(c.calculateBackoff(attempt))
+			c.logRetry(normalizedMethod, actualPath, attempt+1, "http_status", response.StatusCode)
+			if err := waitForRetry(ctx, c.calculateBackoff(attempt)); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		return nil, parseErr
@@ -211,29 +215,33 @@ func (c *Client) RequestRawBody(ctx context.Context, method string, path string,
 		c.logger.Log("INFO", "Sending Zoom API request.", map[string]any{
 			"event":         "request_attempt",
 			"method":        normalizedMethod,
-			"url":           requestURL,
 			"path":          actualPath,
 			"retry_attempt": attempt,
 		})
 		response, reqErr := c.httpClient.Do(request)
-		cancel()
 		if reqErr != nil {
+			cancel()
 			lastErr = reqErr
 			if attempt < c.settings.MaxRetries && isRetriableMethod(normalizedMethod) {
-				c.logRetry(normalizedMethod, requestURL, actualPath, attempt+1, reqErr.Error(), 0)
-				time.Sleep(c.calculateBackoff(attempt))
+				c.logRetry(normalizedMethod, actualPath, attempt+1, "transport", 0)
+				if err := waitForRetry(ctx, c.calculateBackoff(attempt)); err != nil {
+					return nil, err
+				}
 				continue
 			}
 			return nil, reqErr
 		}
-		payload, parseErr := c.handleRawBodyResponse(normalizedMethod, actualPath, requestURL, response, startedAt)
+		payload, parseErr := c.handleRawBodyResponse(normalizedMethod, actualPath, response, startedAt)
+		cancel()
 		if parseErr == nil {
 			return payload, nil
 		}
 		lastErr = parseErr
 		if attempt < c.settings.MaxRetries && isRetriableStatus(response.StatusCode) && isRetriableMethod(normalizedMethod) {
-			c.logRetry(normalizedMethod, requestURL, actualPath, attempt+1, fmt.Sprintf("HTTP %d", response.StatusCode), response.StatusCode)
-			time.Sleep(c.calculateBackoff(attempt))
+			c.logRetry(normalizedMethod, actualPath, attempt+1, "http_status", response.StatusCode)
+			if err := waitForRetry(ctx, c.calculateBackoff(attempt)); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		return nil, parseErr
@@ -271,12 +279,11 @@ func (c *Client) buildHeaders(ctx context.Context, custom map[string]string) (ma
 	return headers, nil
 }
 
-func (c *Client) handleResponse(method string, actualPath string, requestURL string, response *http.Response, startedAt time.Time) (any, error) {
+func (c *Client) handleResponse(method string, actualPath string, response *http.Response, startedAt time.Time) (any, error) {
 	defer response.Body.Close()
 	c.logger.Log("INFO", "Received Zoom API response.", map[string]any{
 		"event":       "response_received",
 		"method":      method,
-		"url":         requestURL,
 		"path":        actualPath,
 		"status_code": response.StatusCode,
 		"duration_ms": time.Since(startedAt).Milliseconds(),
@@ -301,7 +308,6 @@ func (c *Client) handleResponse(method string, actualPath string, requestURL str
 		c.logger.Log("ERROR", "Response body was not valid JSON.", map[string]any{
 			"event":         "invalid_json_response",
 			"method":        method,
-			"url":           requestURL,
 			"path":          actualPath,
 			"status_code":   response.StatusCode,
 			"error_type":    "json_decode",
@@ -313,7 +319,6 @@ func (c *Client) handleResponse(method string, actualPath string, requestURL str
 		c.logger.Log("ERROR", "Response schema validation failed.", map[string]any{
 			"event":         "schema_validation_failed",
 			"method":        method,
-			"url":           requestURL,
 			"path":          actualPath,
 			"status_code":   response.StatusCode,
 			"error_type":    "schema",
@@ -324,12 +329,11 @@ func (c *Client) handleResponse(method string, actualPath string, requestURL str
 	return payload, nil
 }
 
-func (c *Client) handleRawBodyResponse(method string, actualPath string, requestURL string, response *http.Response, startedAt time.Time) ([]byte, error) {
+func (c *Client) handleRawBodyResponse(method string, actualPath string, response *http.Response, startedAt time.Time) ([]byte, error) {
 	defer response.Body.Close()
 	c.logger.Log("INFO", "Received Zoom API response.", map[string]any{
 		"event":       "response_received",
 		"method":      method,
-		"url":         requestURL,
 		"path":        actualPath,
 		"status_code": response.StatusCode,
 		"duration_ms": time.Since(startedAt).Milliseconds(),
@@ -357,15 +361,38 @@ func readBoundedResponseBody(body io.Reader) ([]byte, error) {
 	return data, nil
 }
 
-func (c *Client) logRetry(method string, requestURL string, actualPath string, retryAttempt int, reason string, statusCode int) {
+// waitForRetry makes retry backoff responsive to caller cancellation. A timer
+// is used instead of time.Sleep so a canceled or timed-out parent context stops
+// before another authenticated request is constructed.
+func waitForRetry(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			return nil
+		}
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// logRetry records only an error category and safe request metadata. Transport
+// errors and request URLs may embed query values, account identifiers, or page
+// tokens, so they are deliberately excluded from structured logs.
+func (c *Client) logRetry(method string, actualPath string, retryAttempt int, errorType string, statusCode int) {
 	fields := map[string]any{
 		"event":         "request_retry",
 		"method":        method,
-		"url":           requestURL,
 		"path":          actualPath,
 		"retry_attempt": retryAttempt,
-		"error_type":    "retry",
-		"error_message": reason,
+		"error_type":    errorType,
 	}
 	if statusCode != 0 {
 		fields["status_code"] = statusCode

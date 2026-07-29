@@ -2,6 +2,8 @@ package zoomsdk
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +12,271 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestPhoneDirectoryRawPagesPaginatesSupportedReaders(t *testing.T) {
+	options := PhoneDirectoryListOptions{
+		PageSize:             2,
+		SiteID:               "site-1",
+		CallingType:          100,
+		Status:               "activate",
+		Department:           "Technology",
+		CostCenter:           "IT",
+		Keyword:              "front",
+		CommonAreaDeviceType: 2,
+	}
+
+	for _, id := range phoneDirectoryReaderIDs {
+		id := id
+		t.Run(string(id), func(t *testing.T) {
+			client := buildPhoneDirectoryTestClient(t)
+			descriptor := requirePhoneDirectoryReader(t, id)
+			readRawPages := phoneDirectoryRawReader(client.PhoneDirectory(), id)
+
+			pages, err := readRawPages(context.Background(), options)
+			if err != nil {
+				t.Fatal("raw-page reader returned an unexpected error")
+			}
+			if len(pages) != 2 {
+				t.Fatalf("expected two raw pages, got %d", len(pages))
+			}
+			for index, page := range pages {
+				var payload map[string]json.RawMessage
+				if err := json.Unmarshal(page.Body, &payload); err != nil {
+					t.Fatalf("decode raw page %d: %v", index, err)
+				}
+				if _, ok := payload[descriptor.itemKey]; !ok {
+					t.Fatalf("raw page %d missing original %q collection", index, descriptor.itemKey)
+				}
+			}
+
+			requests := phoneDirectoryRequests(t, client)["/v2"+descriptor.path]
+			if len(requests) != 2 {
+				t.Fatalf("expected two SDK-owned requests, got %d", len(requests))
+			}
+			if got := requests[0].Get("next_page_token"); got != "" {
+				t.Fatalf("first request unexpectedly included next_page_token %q", got)
+			}
+			if got := requests[1].Get("next_page_token"); got != "token-2" {
+				t.Fatalf("second request next_page_token = %q, want token-2", got)
+			}
+			for key, want := range phoneDirectoryOptionValues(options) {
+				got := requests[0].Get(key)
+				if descriptor.allowsQuery(key) && got != want {
+					t.Fatalf("query %s = %q, want %q", key, got, want)
+				}
+				if !descriptor.allowsQuery(key) && got != "" {
+					t.Fatalf("unsupported query %s unexpectedly sent as %q", key, got)
+				}
+			}
+		})
+	}
+}
+
+func TestPhoneDirectoryRawPagesPreserveCompatibilityBodiesBeforeSchemaValidation(t *testing.T) {
+	client := buildPhoneDirectoryTestClient(t)
+	compatibilityBody := `{"users":[{"id":"user-1","department":{"name":"Technology"}}],"next_page_token":""}`
+	client.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, compatibilityBody), nil
+	})}
+
+	if _, err := client.PhoneDirectory().Users(context.Background(), PhoneDirectoryListOptions{}); err == nil {
+		t.Fatal("validated reader should reject the object-valued department fixture")
+	}
+	pages, err := client.PhoneDirectory().UsersRawPages(context.Background(), PhoneDirectoryListOptions{})
+	if err != nil {
+		t.Fatal("raw reader rejected compatibility body")
+	}
+	if len(pages) != 1 || string(pages[0].Body) != compatibilityBody {
+		t.Fatal("raw reader did not preserve the original compatibility body")
+	}
+}
+
+func TestPhoneDirectoryRawPagesHonorInitialTokenAndFailClosedOnPaginationDefects(t *testing.T) {
+	tests := []struct {
+		name       string
+		firstBody  string
+		secondBody string
+		wantError  string
+		wantCalls  int
+	}{
+		{
+			name:       "initial token continues to returned token",
+			firstBody:  `{"users":[],"next_page_token":"after-start"}`,
+			secondBody: `{"users":[],"next_page_token":""}`,
+			wantCalls:  2,
+		},
+		{
+			name:       "empty initial query continues to returned token",
+			firstBody:  `{"users":[],"next_page_token":"after-start"}`,
+			secondBody: `{"users":[]}`,
+			wantCalls:  2,
+		},
+		{
+			name:      "malformed JSON",
+			firstBody: `{"users":[}`,
+			wantError: "invalid JSON",
+			wantCalls: 1,
+		},
+		{
+			name:       "malformed second page discards partial result",
+			firstBody:  `{"users":[],"next_page_token":"after-start"}`,
+			secondBody: `{"users":[}`,
+			wantError:  "invalid JSON",
+			wantCalls:  2,
+		},
+		{
+			name:      "non-string token",
+			firstBody: `{"users":[],"next_page_token":{"value":"secret-token"}}`,
+			wantError: "next_page_token must be a string",
+			wantCalls: 1,
+		},
+		{
+			name:      "null token",
+			firstBody: `{"users":[],"next_page_token":null}`,
+			wantError: "next_page_token must be a string",
+			wantCalls: 1,
+		},
+		{
+			name:      "non-object page",
+			firstBody: `[]`,
+			wantError: "invalid JSON",
+			wantCalls: 1,
+		},
+		{
+			name:      "repeated token",
+			firstBody: `{"users":[],"next_page_token":"start"}`,
+			wantError: "repeated next_page_token",
+			wantCalls: 1,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+		t.Run(test.name, func(t *testing.T) {
+			client := buildPhoneDirectoryTestClient(t)
+			requestTokens := []string{}
+			client.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+				requestTokens = append(requestTokens, request.URL.Query().Get("next_page_token"))
+				if len(requestTokens) == 1 {
+					return jsonResponse(http.StatusOK, test.firstBody), nil
+				}
+				return jsonResponse(http.StatusOK, test.secondBody), nil
+			})}
+
+			options := PhoneDirectoryListOptions{
+				PageSize:      10,
+				NextPageToken: "start",
+			}
+			if test.name == "empty initial query continues to returned token" {
+				options = PhoneDirectoryListOptions{}
+			}
+			pages, err := client.PhoneDirectory().UsersRawPages(context.Background(), options)
+			if test.wantError == "" {
+				if err != nil {
+					t.Fatal("raw-page reader returned an unexpected error")
+				}
+				if len(pages) != 2 {
+					t.Fatalf("expected two pages, got %d", len(pages))
+				}
+				expectedInitialToken := "start"
+				if test.name == "empty initial query continues to returned token" {
+					expectedInitialToken = ""
+				}
+				if len(requestTokens) != 2 || requestTokens[0] != expectedInitialToken || requestTokens[1] != "after-start" {
+					t.Fatal("SDK did not propagate the initial and subsequent page tokens")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantError) {
+				t.Fatalf("raw pagination did not return the sanitized %q error class", test.wantError)
+			}
+			if len(pages) != 0 {
+				t.Fatalf("error returned %d partial pages", len(pages))
+			}
+			if strings.Contains(err.Error(), "secret-token") || strings.Contains(err.Error(), test.firstBody) {
+				t.Fatal("error leaked provider content")
+			}
+			if len(requestTokens) != test.wantCalls {
+				t.Fatalf("request count = %d, want %d", len(requestTokens), test.wantCalls)
+			}
+		})
+	}
+}
+
+func TestPhoneDirectoryRawPagesBoundResponsesAndSanitizeRequestFailures(t *testing.T) {
+	t.Run("oversized body", func(t *testing.T) {
+		client := buildPhoneDirectoryTestClient(t)
+		client.settings.MaxRetries = 0
+		client.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(strings.Repeat("x", int(maxResponseBodyBytes)+1))),
+			}, nil
+		})}
+
+		pages, err := client.PhoneDirectory().UsersRawPages(context.Background(), PhoneDirectoryListOptions{})
+		if err == nil || len(pages) != 0 {
+			t.Fatalf("oversized response returned %d pages or no error", len(pages))
+		}
+		if strings.Contains(err.Error(), strings.Repeat("x", 32)) {
+			t.Fatal("bounded response error leaked provider body")
+		}
+	})
+
+	t.Run("transport detail", func(t *testing.T) {
+		client := buildPhoneDirectoryTestClient(t)
+		client.settings.MaxRetries = 0
+		client.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("dial https://api.zoom.test/v2/phone/users?next_page_token=secret-token")
+		})}
+
+		pages, err := client.PhoneDirectory().UsersRawPages(context.Background(), PhoneDirectoryListOptions{})
+		if err == nil || len(pages) != 0 {
+			t.Fatalf("transport failure returned %d pages or no error", len(pages))
+		}
+		for _, sensitive := range []string{"api.zoom.test", "secret-token", "next_page_token"} {
+			if strings.Contains(err.Error(), sensitive) {
+				t.Fatalf("request error leaked prohibited %q material", sensitive)
+			}
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		client := buildPhoneDirectoryTestClient(t)
+		client.settings.MaxRetries = 0
+		client.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			<-request.Context().Done()
+			return nil, request.Context().Err()
+		})}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		pages, err := client.PhoneDirectory().UsersRawPages(ctx, PhoneDirectoryListOptions{})
+		if !errors.Is(err, context.Canceled) || len(pages) != 0 {
+			t.Fatalf("canceled request returned %d pages or the wrong error class", len(pages))
+		}
+	})
+
+	t.Run("response body lifetime", func(t *testing.T) {
+		client := buildPhoneDirectoryTestClient(t)
+		client.httpClient = &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body: &contextAwareResponseBody{
+					ctx:  request.Context(),
+					body: []byte(`{"users":[],"next_page_token":""}`),
+				},
+			}, nil
+		})}
+
+		pages, err := client.PhoneDirectory().UsersRawPages(context.Background(), PhoneDirectoryListOptions{})
+		if err != nil || len(pages) != 1 {
+			t.Fatalf("response body lifetime produced %d pages or an unexpected error", len(pages))
+		}
+	})
+}
 
 func TestPhoneDirectoryPaginatesSupportedReaders(t *testing.T) {
 	client := buildPhoneDirectoryTestClient(t)
@@ -113,12 +380,18 @@ func TestPhoneDirectoryRequiresInitializedSDK(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "initialized SDK client") {
 		t.Fatalf("expected initialized SDK error, got %v", err)
 	}
+	if _, err := (&PhoneDirectory{}).UsersRawPages(context.Background(), PhoneDirectoryListOptions{}); err == nil || !strings.Contains(err.Error(), "initialized SDK client") {
+		t.Fatalf("expected initialized SDK raw-page error, got %v", err)
+	}
 
 	client := &Client{SDK: &SDK{operations: map[string]*SDKOperation{}}}
 	_, err = client.PhoneDirectory().Users(context.Background(), PhoneDirectoryListOptions{})
 	users := requirePhoneDirectoryReader(t, phoneDirectoryUsers)
 	if err == nil || !strings.Contains(err.Error(), users.operationName) {
 		t.Fatalf("expected missing operation error, got %v", err)
+	}
+	if _, err := client.PhoneDirectory().UsersRawPages(context.Background(), PhoneDirectoryListOptions{}); err == nil || !strings.Contains(err.Error(), users.operationName) {
+		t.Fatalf("expected missing raw-page operation error, got %v", err)
 	}
 }
 
@@ -131,6 +404,9 @@ func TestPhoneDirectoryRejectsUnregisteredReader(t *testing.T) {
 	}
 	if _, err := directory.iterAll(context.Background(), unknown, PhoneDirectoryListOptions{}); err == nil || !strings.Contains(err.Error(), "is not registered") {
 		t.Fatalf("expected unregistered flattened reader error, got %v", err)
+	}
+	if _, err := directory.rawPages(context.Background(), unknown, PhoneDirectoryListOptions{}); err == nil || !strings.Contains(err.Error(), "is not registered") {
+		t.Fatalf("expected unregistered raw-page reader error, got %v", err)
 	}
 }
 
@@ -212,7 +488,15 @@ func phoneDirectorySchemaOperations(t *testing.T) []SchemaOperation {
 							"schema": map[string]any{
 								"type": "object",
 								"properties": map[string]any{
-									descriptor.itemKey:   map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+									descriptor.itemKey: map[string]any{
+										"type": "array",
+										"items": map[string]any{
+											"type": "object",
+											"properties": map[string]any{
+												"department": map[string]any{"type": "string"},
+											},
+										},
+									},
 									"next_page_token":    map[string]any{"type": "string"},
 									"page_size":          map[string]any{"type": "integer"},
 									"total_records":      map[string]any{"type": "integer"},
@@ -298,6 +582,21 @@ func phoneDirectoryPublicReaders(directory *PhoneDirectory, id phoneDirectoryRea
 	}
 }
 
+func phoneDirectoryRawReader(directory *PhoneDirectory, id phoneDirectoryReaderID) func(context.Context, PhoneDirectoryListOptions) ([]PhoneDirectoryRawPage, error) {
+	switch id {
+	case phoneDirectoryUsers:
+		return directory.UsersRawPages
+	case phoneDirectoryCommonAreas:
+		return directory.CommonAreasRawPages
+	case phoneDirectorySharedLineGroups:
+		return directory.SharedLineGroupsRawPages
+	case phoneDirectoryCallQueues:
+		return directory.CallQueuesRawPages
+	default:
+		panic(fmt.Sprintf("unknown phone directory reader %q", id))
+	}
+}
+
 func phoneDirectoryOptionValues(options PhoneDirectoryListOptions) map[string]string {
 	return map[string]string{
 		"page_size":               fmt.Sprint(options.PageSize),
@@ -342,6 +641,27 @@ func cloneValues(values url.Values) url.Values {
 	return cloned
 }
 
+type contextAwareResponseBody struct {
+	ctx  context.Context
+	body []byte
+}
+
+func (body *contextAwareResponseBody) Read(target []byte) (int, error) {
+	if err := body.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(body.body) == 0 {
+		return 0, io.EOF
+	}
+	count := copy(target, body.body)
+	body.body = body.body[count:]
+	return count, nil
+}
+
+func (*contextAwareResponseBody) Close() error {
+	return nil
+}
+
 func TestPhoneDirectoryHelpersDoNotLogPayloadsOrSecrets(t *testing.T) {
 	var output strings.Builder
 	client := buildPhoneDirectoryTestClient(t)
@@ -349,14 +669,17 @@ func TestPhoneDirectoryHelpersDoNotLogPayloadsOrSecrets(t *testing.T) {
 	if _, err := client.PhoneDirectory().Users(context.Background(), PhoneDirectoryListOptions{PageSize: 1}); err != nil {
 		t.Fatalf("users: %v", err)
 	}
+	if _, err := client.PhoneDirectory().UsersRawPages(context.Background(), PhoneDirectoryListOptions{PageSize: 1}); err != nil {
+		t.Fatalf("raw users: %v", err)
+	}
 	logs, err := io.ReadAll(strings.NewReader(output.String()))
 	if err != nil {
 		t.Fatalf("read logs: %v", err)
 	}
 	logText := string(logs)
-	for _, sensitive := range []string{"Bearer token", "users-1", "users-2", "client_secret", "Authorization"} {
+	for _, sensitive := range []string{"Bearer token", "users-1", "users-2", "client_secret", "Authorization", "token-2", "api.zoom.test", `"url"`} {
 		if strings.Contains(logText, sensitive) {
-			t.Fatalf("logs should not include %q: %s", sensitive, logText)
+			t.Fatalf("logs contained prohibited %q material", sensitive)
 		}
 	}
 }
