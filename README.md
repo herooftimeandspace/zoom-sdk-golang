@@ -79,6 +79,39 @@ items, err := client.PhoneDirectory().AllCommonAreas(ctx, zoomsdk.PhoneDirectory
 })
 ```
 
+Compatibility decoders that must inspect the provider payload before generated
+response-schema validation can use the raw-page helpers:
+
+```go
+pages, err := client.PhoneDirectory().UsersRawPages(ctx, zoomsdk.PhoneDirectoryListOptions{
+	PageSize: 100,
+	SiteID:   "site-id",
+})
+if err != nil {
+	return err
+}
+for _, page := range pages {
+	// Decode page.Body with the application's compatibility-aware decoder.
+	// Require the exact "users" collection and validate every accepted item
+	// before replacing application state.
+}
+```
+
+The corresponding methods are `UsersRawPages`, `CommonAreasRawPages`,
+`SharedLineGroupsRawPages`, and `CallQueuesRawPages`. They use the same
+endpoint-specific query allowlists as the validated helpers. The SDK owns
+authentication, request construction, retries, custom base URL behavior,
+timeouts, the 4 MiB per-response limit, and the complete `next_page_token`
+walk. It returns each original body without generated response-schema
+validation and reads only the top-level pagination token needed to continue.
+Malformed JSON, non-string tokens, and repeated tokens fail closed without
+returning partial pages.
+
+Raw-page consumers own exact collection-key checks and compatibility-aware item
+decoding. They must not accept a generic collection fallback, log raw provider
+bodies or page tokens, or use a partially returned result to replace
+last-known-good application state.
+
 `PhoneDirectoryListOptions` only sends filters supported by the target endpoint
 according to the bundled OpenAPI spec. For example, `Department` is sent for
 `Users` and `CallQueues`, while `CommonAreaDeviceType` is only sent for
