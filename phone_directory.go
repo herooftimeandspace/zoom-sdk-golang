@@ -2,6 +2,7 @@ package zoomsdk
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 )
@@ -60,11 +61,14 @@ var phoneDirectoryReaderDescriptors = map[phoneDirectoryReaderID]phoneDirectoryR
 // PhoneDirectory exposes read-only Zoom Phone directory list helpers.
 //
 // The helper methods delegate to the generated SDK operation inventory, so
-// request construction, OAuth, retries, pagination, and response validation
-// stay inside this SDK. Returned items are raw Zoom response objects represented
-// as map-like any values; callers should normalize or redact them at the
-// application boundary and must not log raw payloads, bearer tokens, auth
-// headers, or client secrets.
+// request construction, OAuth, retries, pagination, and response-size limits
+// stay inside this SDK. The standard page and flattened methods also apply SDK
+// response-schema validation. The RawPages methods deliberately return each
+// original bounded response body before response-schema validation so a caller
+// can apply a documented compatibility decoder. Such callers must validate the
+// endpoint's required collection and every accepted item before changing
+// application state. No caller should log raw payloads, page tokens, bearer
+// tokens, auth headers, or client secrets.
 type PhoneDirectory struct {
 	client *Client
 }
@@ -89,9 +93,27 @@ type PhoneDirectoryListOptions struct {
 	CommonAreaDeviceType int
 }
 
+// PhoneDirectoryRawPage contains one original successful list response body.
+//
+// The SDK bounds Body using the same per-response limit as every other raw SDK
+// request, but deliberately does not apply generated response-schema
+// validation. The SDK inspects only the top-level next_page_token needed to
+// fetch subsequent pages. Consumers are responsible for decoding Body,
+// requiring the endpoint's exact collection key, validating accepted items,
+// and keeping raw provider data out of errors and logs.
+type PhoneDirectoryRawPage struct {
+	Body []byte
+}
+
 // Users returns paginated GET /phone/users responses.
 func (d *PhoneDirectory) Users(ctx context.Context, options PhoneDirectoryListOptions) ([]SDKPage, error) {
 	return d.paginate(ctx, phoneDirectoryUsers, options)
+}
+
+// UsersRawPages returns bounded GET /phone/users page bodies before generated
+// response-schema validation while keeping pagination inside the SDK.
+func (d *PhoneDirectory) UsersRawPages(ctx context.Context, options PhoneDirectoryListOptions) ([]PhoneDirectoryRawPage, error) {
+	return d.rawPages(ctx, phoneDirectoryUsers, options)
 }
 
 // AllUsers flattens all users from paginated GET /phone/users responses.
@@ -104,6 +126,13 @@ func (d *PhoneDirectory) CommonAreas(ctx context.Context, options PhoneDirectory
 	return d.paginate(ctx, phoneDirectoryCommonAreas, options)
 }
 
+// CommonAreasRawPages returns bounded GET /phone/common_areas page bodies
+// before generated response-schema validation while keeping pagination inside
+// the SDK.
+func (d *PhoneDirectory) CommonAreasRawPages(ctx context.Context, options PhoneDirectoryListOptions) ([]PhoneDirectoryRawPage, error) {
+	return d.rawPages(ctx, phoneDirectoryCommonAreas, options)
+}
+
 // AllCommonAreas flattens all common areas from paginated GET /phone/common_areas responses.
 func (d *PhoneDirectory) AllCommonAreas(ctx context.Context, options PhoneDirectoryListOptions) ([]any, error) {
 	return d.iterAll(ctx, phoneDirectoryCommonAreas, options)
@@ -114,6 +143,13 @@ func (d *PhoneDirectory) SharedLineGroups(ctx context.Context, options PhoneDire
 	return d.paginate(ctx, phoneDirectorySharedLineGroups, options)
 }
 
+// SharedLineGroupsRawPages returns bounded GET /phone/shared_line_groups page
+// bodies before generated response-schema validation while keeping pagination
+// inside the SDK.
+func (d *PhoneDirectory) SharedLineGroupsRawPages(ctx context.Context, options PhoneDirectoryListOptions) ([]PhoneDirectoryRawPage, error) {
+	return d.rawPages(ctx, phoneDirectorySharedLineGroups, options)
+}
+
 // AllSharedLineGroups flattens all shared line groups from paginated GET /phone/shared_line_groups responses.
 func (d *PhoneDirectory) AllSharedLineGroups(ctx context.Context, options PhoneDirectoryListOptions) ([]any, error) {
 	return d.iterAll(ctx, phoneDirectorySharedLineGroups, options)
@@ -122,6 +158,13 @@ func (d *PhoneDirectory) AllSharedLineGroups(ctx context.Context, options PhoneD
 // CallQueues returns paginated GET /phone/call_queues responses.
 func (d *PhoneDirectory) CallQueues(ctx context.Context, options PhoneDirectoryListOptions) ([]SDKPage, error) {
 	return d.paginate(ctx, phoneDirectoryCallQueues, options)
+}
+
+// CallQueuesRawPages returns bounded GET /phone/call_queues page bodies before
+// generated response-schema validation while keeping pagination inside the
+// SDK.
+func (d *PhoneDirectory) CallQueuesRawPages(ctx context.Context, options PhoneDirectoryListOptions) ([]PhoneDirectoryRawPage, error) {
+	return d.rawPages(ctx, phoneDirectoryCallQueues, options)
 }
 
 // AllCallQueues flattens all call queues from paginated GET /phone/call_queues responses.
@@ -149,6 +192,83 @@ func (d *PhoneDirectory) paginate(ctx context.Context, id phoneDirectoryReaderID
 		return nil, err
 	}
 	return operation.Paginate(ctx, nil, options.query(descriptor), nil)
+}
+
+// rawPages walks one descriptor's next_page_token chain through RawBody. Every
+// request therefore retains the SDK's authentication, retry, URL construction,
+// custom-base-URL, timeout, and response-size behavior without running
+// generated response-schema validation before a compatibility decoder sees the
+// provider body.
+//
+// The token parser intentionally understands only the pagination field needed
+// to continue. Exact collection-key and item validation remain consumer
+// responsibilities because those checks may need application-specific
+// compatibility rules. Any malformed pagination envelope discards the partial
+// result and returns a sanitized validation error.
+func (d *PhoneDirectory) rawPages(ctx context.Context, id phoneDirectoryReaderID, options PhoneDirectoryListOptions) ([]PhoneDirectoryRawPage, error) {
+	descriptor, err := phoneDirectoryReader(id)
+	if err != nil {
+		return nil, err
+	}
+	operation, err := d.operation(descriptor.operationName)
+	if err != nil {
+		return nil, err
+	}
+
+	query := options.query(descriptor)
+	seenTokens := map[string]struct{}{}
+	if options.NextPageToken != "" {
+		seenTokens[options.NextPageToken] = struct{}{}
+	}
+	pages := []PhoneDirectoryRawPage{}
+	for {
+		body, err := operation.RawBody(ctx, nil, query, nil, nil)
+		if err != nil {
+			if contextError := ctx.Err(); contextError != nil {
+				return nil, contextError
+			}
+			return nil, &ValidationError{Message: fmt.Sprintf("phone directory %s raw page request failed", descriptor.itemKey)}
+		}
+		nextPageToken, err := phoneDirectoryRawNextPageToken(body)
+		if err != nil {
+			return nil, err
+		}
+		pages = append(pages, PhoneDirectoryRawPage{Body: body})
+		if nextPageToken == "" {
+			return pages, nil
+		}
+		if _, repeated := seenTokens[nextPageToken]; repeated {
+			return nil, &ValidationError{Message: "phone directory raw pagination repeated next_page_token"}
+		}
+		seenTokens[nextPageToken] = struct{}{}
+		if query == nil {
+			query = map[string]any{}
+		}
+		query["next_page_token"] = nextPageToken
+	}
+}
+
+// phoneDirectoryRawNextPageToken extracts only the pagination token from an
+// otherwise opaque raw provider page. Error messages never include the body or
+// token because both may contain tenant or credential-adjacent material.
+func phoneDirectoryRawNextPageToken(body []byte) (string, error) {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope == nil {
+		return "", &ValidationError{Message: "phone directory raw page contains invalid JSON object"}
+	}
+	rawToken, present := envelope["next_page_token"]
+	if !present {
+		return "", nil
+	}
+	var decodedToken any
+	if err := json.Unmarshal(rawToken, &decodedToken); err != nil {
+		return "", &ValidationError{Message: "phone directory raw page next_page_token must be a string"}
+	}
+	token, ok := decodedToken.(string)
+	if !ok {
+		return "", &ValidationError{Message: "phone directory raw page next_page_token must be a string"}
+	}
+	return token, nil
 }
 
 // iterAll resolves a descriptor's generated SDK operation and flattens all

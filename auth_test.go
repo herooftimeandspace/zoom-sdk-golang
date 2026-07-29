@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +24,7 @@ func TestTokenResponseValidateRejectsBadTokenType(t *testing.T) {
 
 func TestTokenManagerFetchesAndCachesToken(t *testing.T) {
 	calls := 0
+	var logs strings.Builder
 	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
 		if r.URL.String() != "https://zoom.us/oauth/token?account_id=acct&grant_type=account_credentials" {
@@ -40,7 +42,7 @@ func TestTokenManagerFetchesAndCachesToken(t *testing.T) {
 	})}
 
 	settings := DefaultSettings()
-	manager := NewTokenManager(httpClient, settings, "", DefaultLogger())
+	manager := NewTokenManager(httpClient, settings, "", NewLogger(&logs))
 	manager.accountID = "acct"
 	manager.clientID = "client"
 	manager.clientSecret = "secret"
@@ -58,6 +60,11 @@ func TestTokenManagerFetchesAndCachesToken(t *testing.T) {
 	}
 	if token != "fresh-token" || calls != 1 {
 		t.Fatalf("expected cached token reuse, token=%s calls=%d", token, calls)
+	}
+	for _, sensitive := range []string{"https://zoom.us", "acct", "client", "secret", "fresh-token", `"url"`} {
+		if strings.Contains(logs.String(), sensitive) {
+			t.Fatalf("OAuth logs contained prohibited %q material", sensitive)
+		}
 	}
 }
 
