@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 )
 
 func TestRenderPathRejectsMissingParameters(t *testing.T) {
@@ -299,6 +300,50 @@ func TestClientRequestRawBodyRetriesTransportAndStatusFailures(t *testing.T) {
 	}
 	if string(body) != "ok" || attempts != 3 {
 		t.Fatalf("raw body = %q after %d attempts", body, attempts)
+	}
+}
+
+func TestClientRequestRawBodyStopsRetryBackoffOnCancellation(t *testing.T) {
+	settings := DefaultSettings()
+	settings.BaseURL = "https://proxy.zoom.test/v2"
+	settings.MaxRetries = 1
+	settings.BackoffBaseSeconds = 30
+	settings.BackoffMaxSeconds = 30
+	attempts := 0
+	ctx, cancel := context.WithCancel(context.Background())
+	httpClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		attempts++
+		cancel()
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{}, Body: http.NoBody}, nil
+	})}
+	client := &Client{
+		settings:     settings,
+		httpClient:   httpClient,
+		logger:       DefaultLogger(),
+		tokenManager: NewTokenManager(httpClient, settings, "test-token", DefaultLogger()),
+	}
+
+	startedAt := time.Now()
+	_, err := client.RequestRawBody(ctx, http.MethodGet, "/users", RequestOptions{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context cancellation", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts = %d, want no retry after cancellation", attempts)
+	}
+	if elapsed := time.Since(startedAt); elapsed > time.Second {
+		t.Fatalf("canceled retry backoff took %s", elapsed)
+	}
+}
+
+func TestWaitForRetryCompletesPositiveDelay(t *testing.T) {
+	if err := waitForRetry(context.Background(), time.Nanosecond); err != nil {
+		t.Fatalf("positive retry delay failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := waitForRetry(ctx, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("zero retry delay returned %v, want context cancellation", err)
 	}
 }
 

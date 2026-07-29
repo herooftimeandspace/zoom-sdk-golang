@@ -89,7 +89,6 @@ func (m *TokenManager) GetAccessToken(ctx context.Context) (string, error) {
 			"event":            "token_acquired",
 			"method":           http.MethodPost,
 			"path":             "/oauth/token",
-			"url":              m.oauthURL + "/oauth/token",
 			"status_code":      200,
 			"token_expires_at": expiry.UTC().Format(time.RFC3339),
 		})
@@ -124,12 +123,10 @@ func (m *TokenManager) fetchToken(ctx context.Context) (TokenResponse, time.Time
 	if err != nil {
 		if m.logger != nil {
 			m.logger.Log("ERROR", "Failed to acquire Zoom access token.", map[string]any{
-				"event":         "token_acquisition_failed",
-				"method":        http.MethodPost,
-				"path":          "/oauth/token",
-				"url":           m.oauthURL + "/oauth/token",
-				"error_type":    "transport",
-				"error_message": err.Error(),
+				"event":      "token_acquisition_failed",
+				"method":     http.MethodPost,
+				"path":       "/oauth/token",
+				"error_type": "transport",
 			})
 		}
 		return TokenResponse{}, time.Time{}, err
