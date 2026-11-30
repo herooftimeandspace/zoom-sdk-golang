@@ -36,8 +36,25 @@ type RequestOptions struct {
 	Timeout    time.Duration
 }
 
+// ClientOption customizes a Client during construction.
+type ClientOption func(*clientOptions)
+
+type clientOptions struct {
+	logger *Logger
+}
+
+// WithLogger attaches a logger to the client and its token manager. A nil
+// logger keeps the default, which discards all records.
+func WithLogger(logger *Logger) ClientOption {
+	return func(o *clientOptions) {
+		if logger != nil {
+			o.logger = logger
+		}
+	}
+}
+
 // NewClient constructs a client from validated settings.
-func NewClient(settings Settings, accessToken string) (*Client, error) {
+func NewClient(settings Settings, accessToken string, opts ...ClientOption) (*Client, error) {
 	if err := settings.Validate(); err != nil {
 		return nil, err
 	}
@@ -50,7 +67,13 @@ func NewClient(settings Settings, accessToken string) (*Client, error) {
 		return nil, err
 	}
 	httpClient := &http.Client{Timeout: time.Duration(settings.TimeoutSeconds * float64(time.Second))}
-	logger := DefaultLogger()
+	options := clientOptions{logger: DefaultLogger()}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+	logger := options.logger
 	client := &Client{
 		settings:        settings,
 		defaultAccount:  settings.AccountID,
@@ -69,12 +92,12 @@ func NewClient(settings Settings, accessToken string) (*Client, error) {
 }
 
 // NewClientFromEnvironment constructs a client from environment variables.
-func NewClientFromEnvironment(loadDotenv bool, accessToken string) (*Client, error) {
+func NewClientFromEnvironment(loadDotenv bool, accessToken string, opts ...ClientOption) (*Client, error) {
 	settings, err := LoadSettingsFromEnvironment(loadDotenv)
 	if err != nil {
 		return nil, err
 	}
-	return NewClient(settings, accessToken)
+	return NewClient(settings, accessToken, opts...)
 }
 
 // DefaultAccountID returns the account id used for account-scoped SDK calls.
@@ -291,7 +314,7 @@ func (c *Client) handleResponse(method string, actualPath string, response *http
 		"trace_id":    response.Header.Get("x-zm-trackingid"),
 	})
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return nil, fmt.Errorf("request failed with status %d", response.StatusCode)
+		return nil, newAPIError(response)
 	}
 	if response.StatusCode == http.StatusNoContent {
 		return nil, c.schemaRegistry.ValidateResponse(method, actualPath, response.StatusCode, nil)
@@ -341,7 +364,7 @@ func (c *Client) handleRawBodyResponse(method string, actualPath string, respons
 		"trace_id":    response.Header.Get("x-zm-trackingid"),
 	})
 	if response.StatusCode < 200 || response.StatusCode > 299 {
-		return nil, fmt.Errorf("request failed with status %d", response.StatusCode)
+		return nil, newAPIError(response)
 	}
 	if response.StatusCode == http.StatusNoContent {
 		return nil, nil
