@@ -163,6 +163,47 @@ path deliberately skips response schema validation, so the downstream decoder
 must reject malformed or incomplete provider data rather than silently
 accepting a partial result.
 
+## API errors
+
+Any non-2xx Zoom API response from `Request`, `RequestRawBody`, or the
+generated operations is returned as `*zoomsdk.APIError`:
+
+```go
+_, err := client.Request(ctx, "PATCH", "/phone/users/{userId}", opts)
+var apiErr *zoomsdk.APIError
+if errors.As(err, &apiErr) {
+	log.Printf("status=%d code=%d message=%q tracking=%s",
+		apiErr.StatusCode, apiErr.Code, apiErr.Message, apiErr.TrackingID)
+}
+```
+
+| Field | Source |
+| --- | --- |
+| `StatusCode` | HTTP status |
+| `Code` | Zoom's `code` from the error body; `0` when absent or unparsable |
+| `Message` | Zoom's `message`; control characters stripped, capped at 512 bytes |
+| `RequestID` | `x-request-id` response header |
+| `TrackingID` | `x-zm-trackingid` response header |
+
+`Error()` keeps the `request failed with status <n>` prefix and appends the
+Zoom code and message when present. The raw error body is never kept on the
+error. OAuth token endpoint failures stay status-only and do not use
+`APIError`.
+
+## Logging
+
+Clients discard log records by default. Pass `WithLogger` to `NewClient` or
+`NewClientFromEnvironment` to receive JSON records, including
+`response_received` with `status_code`, `request_id`, and `trace_id`
+(`x-zm-trackingid`) for successful calls and retries as well as failures:
+
+```go
+client, err := zoomsdk.NewClient(settings, "", zoomsdk.WithLogger(zoomsdk.ConfigureLogging()))
+```
+
+The logger is shared with the OAuth token manager. Response bodies and
+Authorization headers are never logged.
+
 ## Vendored parity assets
 
 Migration parity is enforced with committed artifacts under
